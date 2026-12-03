@@ -1,6 +1,8 @@
 """Claude sessions through AgentApp: saved when the turn ends, erased with the conversation."""
 
 import json
+import os
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,19 +19,21 @@ def remote(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setattr(hs, "_known", {})
     monkeypatch.setattr(hs, "_private_remotes", set())
+    monkeypatch.setattr(hs, "_busy", set())
+    (tmp_path / "workspace").mkdir()
+    monkeypatch.chdir(tmp_path / "workspace")
     return remote
 
 
 def _cli(session, text):
-    """The CLI's part of a turn, on the files it reads and writes."""
-    projects = hs._claude_home() / "projects"
-    found = sorted(projects.glob(f"*/{session.session_id}.jsonl"))
+    """The CLI's part of a turn, on the files it reads and writes: it resumes only from its working directory's project folder."""
+    project = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.getcwd()))
+    assert len(project) <= 200, "the CLI would cut and hash this name"
+    path = hs._claude_home() / "projects" / project / f"{session.session_id}.jsonl"
     if "resume" in session.options:
-        assert found
-        path = found[0]
+        assert path.exists(), "No conversation found with session ID"
     else:
-        assert not found
-        path = projects / "-workspace-app" / f"{session.session_id}.jsonl"
+        assert not path.exists()
         path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as transcript:
         transcript.write(json.dumps({"type": "user", "text": text}) + "\n")
@@ -179,3 +183,108 @@ def test_expired_sessions_are_erased_at_startup_without_a_turn(remote):
             time.sleep(0.05)
 
     assert hs._latest(remote / _sid()).deleted is True
+
+
+def test_a_run_is_saved_before_the_client_hears_it_finished(remote, monkeypatch):
+    # A client that sends its next message on RUN_FINISHED must find this turn
+    # in the session.
+    from hopsworks_agents.protocol import agui
+
+    order = []
+    real_save, real_finished = hs._save, agui.RunStream._finished
+
+    def save(*args, **kwargs):
+        order.append("saved")
+        return real_save(*args, **kwargs)
+
+    def finished(self, *args, **kwargs):
+        order.append("finished")
+        return real_finished(self, *args, **kwargs)
+
+    monkeypatch.setattr(hs, "_save", save)
+    monkeypatch.setattr(agui.RunStream, "_finished", finished)
+    app = _app()
+
+    TestClient(app).post(
+        "/v1/run",
+        json={
+            "threadId": "conv_app",
+            "runId": "r",
+            "messages": [{"id": "m", "role": "user", "content": "one"}],
+            "tools": [],
+            "context": [],
+            "forwardedProps": {},
+        },
+    )
+
+    assert order == ["saved", "finished"]
+    assert _stored(remote) == ["one"]
+
+
+def test_a_delete_tries_every_store_before_it_reports(remote, monkeypatch):
+    client = TestClient(_app())
+    _ask(client, "one")
+    purged = []
+    app_memory = client.app.memory
+    monkeypatch.setattr(
+        app_memory, "purge_vectors", lambda **kwargs: purged.append(kwargs)
+    )
+
+    def stuck(session_id):
+        raise OSError("Input/output error")
+
+    monkeypatch.setattr(hs, "_erase", stuck)
+    response = client.delete("/v1/conversations/conv_app")
+
+    assert response.status_code == 500
+    assert response.json()["detail"]["code"] == "session_erase_failed"
+    # The searchable copies went all the same.
+    assert purged == [{"conversation_id": "conv_app"}]
+
+
+def test_a_delete_on_an_agent_without_sessions_writes_nothing(remote):
+    app = AgentApp(memory=InMemoryAgentMemory())
+
+    @app.chat
+    async def chat(request):
+        return "no session"
+
+    client = TestClient(app)
+    _ask(client, "x")
+
+    assert client.delete("/v1/conversations/conv_app").status_code == 204
+    assert not remote.exists()
+
+
+def test_a_blocking_handler_is_saved_once_it_returns(remote):
+    import asyncio
+    import threading
+    import time
+
+    from hopsworks_agents.protocol.context import HandlerContext
+    from hopsworks_agents.protocol.models import ChatRequest
+
+    app = _app()
+    ctx = HandlerContext(
+        ChatRequest.model_validate(
+            {
+                "conversation_id": "conv_app",
+                "message": {"role": "user", "content": [{"type": "text", "text": "x"}]},
+            }
+        ),
+        app.memory,
+        "claude_agents",
+        "resp_1",
+    )
+    session = ctx.claude_session()
+    ctx._handler_returned.clear()  # the worker thread is still going
+
+    def handler_goes_on():
+        time.sleep(0.2)
+        _cli(session, "written late")
+        ctx._handler_returned.set()
+
+    threading.Thread(target=handler_goes_on).start()
+    asyncio.run(app._save_sessions(ctx))
+
+    assert _stored(remote) == ["written late"]
